@@ -34,9 +34,8 @@ use crate::{
         callable::CallableTypeKind,
         class::{
             ClassInstanceFlags, ClassMemberResult, ClassMetaclass, CodeGeneratorKind, DisjointBase,
-            DynamicTypedDictLiteral, Field, FieldKind, InstanceMemberResult, MetaclassError,
-            MetaclassErrorKind, MethodDecorator, MroLookup, NamedTupleField,
-            synthesize_namedtuple_class_member,
+            Field, FieldKind, InstanceMemberResult, MetaclassError, MetaclassErrorKind,
+            MethodDecorator, MroLookup, NamedTupleField, synthesize_namedtuple_class_member,
             typed_dict::{TypedDictFields, synthesize_typed_dict_method, typed_dict_class_member},
         },
         context::InferContext,
@@ -52,7 +51,9 @@ use crate::{
         mro::{Mro, MroIterator},
         signatures::CallableSignature,
         tuple::{FixedLengthTuple, Tuple},
-        typed_dict::{TypedDictParams, TypedDictType, typed_dict_params_from_class_def},
+        typed_dict::{
+            TypedDictParams, TypedDictSchema, TypedDictType, typed_dict_params_from_class_def,
+        },
         variance::{MemberVariance, VarianceInferable, VarianceOrigin, VarianceTerm},
         visitor::{TypeCollector, TypeVisitor, walk_type_with_recursion_guard},
     },
@@ -207,6 +208,11 @@ struct InheritedFrozenDataclassFields<'db> {
 struct OwnClassFields<'db> {
     fields: FxIndexMap<Name, Field<'db>>,
     class_variables: Box<[Name]>,
+}
+
+enum FieldSource<'db> {
+    Static(StaticClassLiteral<'db>, &'db OwnClassFields<'db>),
+    DynamicTypedDict(&'db TypedDictSchema<'db>),
 }
 
 /// Class-wide inputs shared by lookups of different names and specializations.
@@ -2776,6 +2782,74 @@ impl<'db> StaticClassLiteral<'db> {
         self.fields_inner(db, specialization, field_policy)
     }
 
+    /// Return the fields that can override or extend a direct `TypedDict` base.
+    pub(crate) fn typed_dict_fields_to_check(
+        self,
+        db: &'db dyn Db,
+        direct_bases: &[ClassType<'db>],
+    ) -> &'db FxIndexMap<Name, Field<'db>> {
+        let child = self.identity_specialization(db);
+        let specialization = child.specialization(db);
+
+        // With one base at the expected specialization, only our own fields can differ.
+        // With multiple bases, even an empty subclass can inherit conflicting fields.
+        if let [base] = direct_bases
+            && self.explicit_bases(db).len() == 1
+            && child.iter_mro(db).nth(1) == Some(ClassBase::Class(*base))
+        {
+            // Infer the bases' annotations in the same order as `fields_inner`, without
+            // copying their fields into a merged map. If we start by requesting the base
+            // schema instead, recursive annotations can enter a cycle that never converges.
+            for source in self.field_sources(db, specialization, CodeGeneratorKind::TypedDict) {
+                if let FieldSource::Static(class, fields) = source
+                    && class == self
+                {
+                    return &fields.fields;
+                }
+            }
+        }
+
+        self.fields(db, specialization, CodeGeneratorKind::TypedDict)
+    }
+
+    /// Infer each class's fields in the order in which they contribute to the merged map.
+    fn field_sources(
+        self,
+        db: &'db dyn Db,
+        specialization: Option<Specialization<'db>>,
+        field_policy: CodeGeneratorKind<'db>,
+    ) -> impl Iterator<Item = FieldSource<'db>> {
+        self.iter_mro(db, specialization)
+            .rev()
+            .filter_map(move |superclass| {
+                let class = superclass.into_class()?;
+
+                if let Some((class_literal, specialization)) =
+                    class.static_class_literal_and_specialization(db)
+                {
+                    // Pydantic collects annotated attributes from every class in the model's MRO,
+                    // including ordinary classes that are not themselves Pydantic models.
+                    if field_policy.is_pydantic() || field_policy.matches(db, class_literal.into())
+                    {
+                        let fields = class_literal.own_fields_with_class_variables(
+                            db,
+                            specialization,
+                            field_policy,
+                        );
+                        return Some(FieldSource::Static(class_literal, fields));
+                    }
+                }
+
+                if field_policy == CodeGeneratorKind::TypedDict
+                    && let ClassLiteral::DynamicTypedDict(typeddict) = class.class_literal(db)
+                {
+                    return Some(FieldSource::DynamicTypedDict(typeddict.items(db)));
+                }
+
+                None
+            })
+    }
+
     #[salsa::tracked(
         returns(ref),
         cycle_initial=|_, _, _, _, _, _| FxIndexMap::default(),
@@ -2787,11 +2861,6 @@ impl<'db> StaticClassLiteral<'db> {
         specialization: Option<Specialization<'db>>,
         field_policy: CodeGeneratorKind<'db>,
     ) -> FxIndexMap<Name, Field<'db>> {
-        enum FieldSource<'db> {
-            Static(StaticClassLiteral<'db>, Option<Specialization<'db>>),
-            DynamicTypedDict(DynamicTypedDictLiteral<'db>),
-        }
-
         debug_assert_ne!(
             field_policy,
             CodeGeneratorKind::NamedTuple,
@@ -2800,35 +2869,9 @@ impl<'db> StaticClassLiteral<'db> {
 
         let mut class_variables = FxIndexSet::default();
         let mut map: FxIndexMap<_, _> = self
-            .iter_mro(db, specialization)
-            .rev()
-            .filter_map(|superclass| {
-                let class = superclass.into_class()?;
-
-                if let Some((class_literal, specialization)) =
-                    class.static_class_literal_and_specialization(db)
-                {
-                    // Pydantic collects annotated attributes from every class in the model's MRO,
-                    // including ordinary classes that are not themselves Pydantic models.
-                    if field_policy.is_pydantic() || field_policy.matches(db, class_literal.into())
-                    {
-                        return Some(FieldSource::Static(class_literal, specialization));
-                    }
-                }
-
-                if field_policy == CodeGeneratorKind::TypedDict
-                    && let ClassLiteral::DynamicTypedDict(typeddict) = class.class_literal(db)
-                {
-                    return Some(FieldSource::DynamicTypedDict(typeddict));
-                }
-
-                None
-            })
+            .field_sources(db, specialization, field_policy)
             .flat_map(|source| match source {
-                FieldSource::Static(class, specialization) => {
-                    let own_fields =
-                        class.own_fields_with_class_variables(db, specialization, field_policy);
-
+                FieldSource::Static(_, own_fields) => {
                     if field_policy.is_dataclass_like() || field_policy.is_pydantic() {
                         class_variables.extend(own_fields.class_variables.iter().cloned());
                         for name in own_fields.fields.keys() {
@@ -2843,8 +2886,8 @@ impl<'db> StaticClassLiteral<'db> {
                             .map(|(name, field)| (name.clone(), field.clone())),
                     )
                 }
-                FieldSource::DynamicTypedDict(typeddict) => {
-                    Either::Right(typeddict.items(db).iter().map(|(name, td_field)| {
+                FieldSource::DynamicTypedDict(items) => {
+                    Either::Right(items.iter().map(|(name, td_field)| {
                         (
                             name.clone(),
                             Field {

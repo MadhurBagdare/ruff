@@ -5,14 +5,14 @@ use ruff_db::{
     diagnostic::{Annotation, Diagnostic, Span, SubDiagnostic, SubDiagnosticSeverity},
     parsed::parsed_module,
 };
-use ruff_python_ast::{self as ast, name::Name};
+use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 use rustc_hash::FxHashSet;
 
 use crate::{
-    Db, FxIndexMap, ProgramEnvironment,
+    Db, ProgramEnvironment,
     types::{
-        ClassBase, ClassType, StaticClassLiteral, Type, TypedDictType,
+        ClassType, StaticClassLiteral, Type, TypedDictType,
         class::{CodeGeneratorKind, Field},
         context::InferContext,
         diagnostic::{
@@ -99,25 +99,6 @@ fn validate_typed_dict_class_body_statements(
     }
 }
 
-fn fields_to_check<'db>(
-    db: &'db dyn Db,
-    class: StaticClassLiteral<'db>,
-    direct_bases: &[ClassType<'db>],
-) -> &'db FxIndexMap<Name, Field<'db>> {
-    let child = class.identity_specialization(db);
-    // If we inherit a single base with the expected specialization, only our own fields
-    // can override or extend it. Avoid caching a copy of every inherited field per subclass.
-    // With multiple bases, even an empty subclass can inherit conflicting fields.
-    if let [base] = direct_bases
-        && class.explicit_bases(db).len() == 1
-        && child.iter_mro(db).nth(1) == Some(ClassBase::Class(*base))
-    {
-        class.own_fields(db, child.specialization(db), CodeGeneratorKind::TypedDict)
-    } else {
-        class.fields(db, child.specialization(db), CodeGeneratorKind::TypedDict)
-    }
-}
-
 fn validate_typed_dict_field_overrides<'db>(
     context: &InferContext<'db, '_>,
     class: StaticClassLiteral<'db>,
@@ -129,7 +110,7 @@ fn validate_typed_dict_field_overrides<'db>(
 
     let db = context.db();
     let env = context.program_environment();
-    let child_fields = fields_to_check(db, class, direct_bases);
+    let child_fields = class.typed_dict_fields_to_check(db, direct_bases);
     let mut reported_fields = FxHashSet::default();
 
     for base in direct_bases {
@@ -204,7 +185,8 @@ fn validate_typed_dict_openness<'db>(
     // Only closed bases and bases with explicit extra items constrain new keys.
     // Report the first invalid key in schema order, regardless of declaration order.
     let child_items = LazyCell::new(|| {
-        fields_to_check(db, class, direct_bases)
+        class
+            .typed_dict_fields_to_check(db, direct_bases)
             .iter()
             .filter(|(_, field)| !field.is_kw_only_sentinel(db))
             .sorted_unstable_by_key(|(name, _)| *name)
